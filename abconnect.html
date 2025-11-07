@@ -1,0 +1,1355 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AB Connect Gás - Angola</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        /* Define a fonte Inter e fallback */
+        :root {
+            font-family: 'Inter', sans-serif;
+        }
+        /* Cor de destaque Laranja */
+        .primary-color {
+            background-color: #ea580c; /* orange-600 */
+        }
+        .text-primary-color {
+            color: #ea580c;
+        }
+        .border-primary-color {
+            border-color: #ea580c;
+        }
+        /* Estilização para o container principal */
+        #app-container {
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            background-color: #f7f8f9;
+        }
+        /* Animação simples para o modal */
+        @keyframes pulse-in {
+            from { opacity: 0; transform: scale(0.95); }
+            to { opacity: 1; transform: scale(1); }
+        }
+        .animate-pulse-in {
+            animation: pulse-in 0.2s ease-out;
+        }
+        /* Estilização para a bolha do chat */
+        #ai-chat-button {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            z-index: 90;
+            transition: transform 0.2s;
+        }
+        #ai-chat-button:hover {
+            transform: scale(1.05);
+        }
+    </style>
+</head>
+<body>
+
+    <div id="app-container" class="w-full max-w-4xl mx-auto shadow-xl">
+
+        <!-- HEADER (Cabeçalho Fixo) -->
+        <header class="w-full primary-color p-4 shadow-lg flex justify-between items-center sticky top-0 z-50">
+            <h1 class="text-2xl font-bold text-white flex items-center">
+                <i data-lucide="droplet" class="mr-2 h-6 w-6"></i> AB Connect Gás
+            </h1>
+            <div id="auth-info" class="text-white text-sm flex items-center space-x-2">
+                <!-- Informações de autenticação e botão de perfil/sair -->
+            </div>
+        </header>
+
+        <!-- MAIN CONTENT (Conteúdo Principal) -->
+        <main id="main-content" class="flex-grow w-full p-4 sm:p-6">
+            <!-- O conteúdo da aplicação (Cliente, Entregador, Admin) será injetado aqui -->
+            <div id="loading-indicator" class="text-center p-8 text-gray-500">
+                A carregar a aplicação...
+            </div>
+        </main>
+
+        <!-- FOOTER (Rodapé) - Simples e Fixo -->
+        <footer class="w-full bg-gray-800 p-3 text-center text-xs text-gray-400">
+            © 2025 AB Connect Gás | Desenvolvido com Gemini
+        </footer>
+
+    </div>
+
+    <!-- BOTÃO FLUTUANTE DO ASSISTENTE DE IA -->
+    <button id="ai-chat-button" onclick="toggleAiChat()" class="primary-color text-white p-4 rounded-full shadow-lg">
+        <i data-lucide="message-square" class="h-6 w-6"></i>
+    </button>
+    <!-- FIM BOTÃO FLUTUANTE -->
+
+    <!-- Firebase Imports e Scripts -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, collection, query, where, addDoc, updateDoc, deleteDoc, getDocs, setDoc, getDoc, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Configurações e Variáveis Globais (MANDATÓRIO)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'ab-connect-gas';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // --- CONSTANTES DE PREÇOS (AJUSTADAS CONFORME PEDIDO) ---
+        const MONTHLY_FEE_KZ = 800;
+        const PRICE_12KG_KZ = 1000;
+        const PRICE_50KG_KZ = 4000; 
+
+        let app, db, auth;
+        let userId = null;
+        let userRole = 'guest'; // 'guest', 'cliente', 'entregador', 'admin'
+        let isAuthReady = false;
+        
+        // Estado da subscrição do cliente (mantido em memória)
+        let clientSubscriptionStatus = 'Inativa'; // 'Inativa', 'Ativa'
+        let clientSubscriptionExpiry = null;
+        let unsubscribeSubscription = null;
+        let unsubscribeDriverOrders = null;
+        let unsubscribeAdminOrders = null;
+        let unsubscribeDriverProfiles = null;
+        
+        // Estado dos pedidos do cliente (mantido em memória para o Assistente AI)
+        let clientOrders = [];
+        let unsubscribeClientOrders = null;
+
+
+        // Ativa o log de debug do Firestore
+        setLogLevel('Debug');
+
+        // --- FUNÇÕES DE UTILIDADE ---
+
+        /**
+         * Converte um objeto em uma string de consulta (ex: ?key=value).
+         * @param {Object} data 
+         * @returns {string} HTML com ícone e mensagem.
+         */
+        const icon = (name, className = "h-5 w-5") => {
+            return `<i data-lucide="${name}" class="${className}" style="display:inline-block"></i>`;
+        };
+
+        /**
+         * Mostra uma notificação de sucesso ou erro (substitui alert()).
+         * @param {string} message 
+         * @param {string} type 'success' ou 'error'
+         */
+        const showNotification = (message, type = 'success') => {
+            const container = document.getElementById('main-content');
+            let existing = document.getElementById('notification-box');
+            if (existing) existing.remove();
+
+            const bgColor = type === 'success' ? 'bg-green-500' : 'bg-red-500';
+            const html = `
+                <div id="notification-box" class="fixed top-20 right-4 p-4 rounded-lg shadow-xl text-white ${bgColor} z-50 transition-transform transform translate-x-0" style="min-width: 250px;">
+                    <div class="flex items-center">
+                        ${icon(type === 'success' ? 'check-circle' : 'alert-triangle', 'h-5 w-5 mr-2')}
+                        <span>${message}</span>
+                    </div>
+                </div>
+            `;
+            container.insertAdjacentHTML('afterbegin', html);
+            
+            // Remove a notificação após 4 segundos
+            setTimeout(() => {
+                const box = document.getElementById('notification-box');
+                if (box) box.classList.add('translate-x-full');
+                setTimeout(() => { if (box) box.remove(); }, 300);
+            }, 4000);
+        };
+
+        /**
+         * Obtém o caminho da coleção (coleção pública para dados de domínio).
+         * @param {string} collectionName 
+         * @returns {string} Caminho completo do Firestore.
+         */
+        const getCollectionPath = (collectionName) => {
+            return `artifacts/${appId}/public/data/${collectionName}`;
+        };
+
+        // --- AUTENTICAÇÃO E INICIALIZAÇÃO FIREBASE ---
+
+        const initializeFirebase = async () => {
+            if (Object.keys(firebaseConfig).length === 0) {
+                console.error("Firebase config is missing. Cannot initialize Firestore.");
+                document.getElementById('loading-indicator').innerHTML = 'Erro: Configuração do Firebase indisponível.';
+                return;
+            }
+
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                await authenticateUser();
+
+            } catch (error) {
+                console.error("Error during Firebase initialization:", error);
+                document.getElementById('loading-indicator').innerHTML = `Erro ao inicializar: ${error.message}`;
+            }
+        };
+
+        const authenticateUser = () => {
+            return new Promise((resolve) => {
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        await checkAndSetUserRole(user.uid);
+                    } else {
+                        // Se não houver usuário, tenta login anônimo
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    }
+                    isAuthReady = true;
+                    updateHeaderUI();
+                    renderApp();
+                    resolve();
+                });
+            });
+        };
+
+        /**
+         * Verifica o perfil do usuário no Firestore (ou define como 'cliente' se for a primeira vez).
+         * @param {string} uid 
+         */
+        const checkAndSetUserRole = async (uid) => {
+            const userDocRef = doc(db, `artifacts/${appId}/users/${uid}/profile/main`);
+            
+            try {
+                const docSnap = await getDoc(userDocRef);
+                if (docSnap.exists()) {
+                    userRole = docSnap.data().role || 'cliente';
+                } else {
+                    // Novo usuário: define como 'cliente' por padrão
+                    userRole = 'cliente';
+                    await setDoc(userDocRef, { role: userRole, createdAt: new Date().getTime() }, { merge: true });
+                }
+            } catch (e) {
+                console.error("Erro ao carregar/definir função:", e);
+                userRole = 'cliente'; // Fallback
+            }
+        };
+
+        /**
+         * Altera a função (role) do usuário (usado pelo Admin/para demonstração).
+         * @param {string} newRole 
+         */
+        const switchUserRole = async (newRole) => {
+            if (!userId) return;
+
+            const userDocRef = doc(db, `artifacts/${appId}/users/${userId}/profile/main`);
+            try {
+                await setDoc(userDocRef, { role: newRole, updatedAt: new Date().getTime() }, { merge: true });
+                userRole = newRole;
+                showNotification(`Função alterada para ${newRole}!`, 'success');
+                updateHeaderUI();
+                renderApp();
+            } catch (e) {
+                showNotification("Erro ao mudar a função.", 'error');
+                console.error("Erro ao mudar a função:", e);
+            }
+        };
+
+        // --- UI GERAL E RENDERIZAÇÃO ---
+
+        const updateHeaderUI = () => {
+            const authInfo = document.getElementById('auth-info');
+            if (!authInfo) return;
+
+            const displayRole = {
+                'guest': 'Convidado',
+                'cliente': 'Cliente',
+                'entregador': 'Entregador',
+                'admin': 'Administrador'
+            }[userRole] || 'Desconhecido';
+            
+            const color = userRole === 'admin' ? 'text-yellow-300' : 'text-white';
+
+            authInfo.innerHTML = `
+                <div class="${color} font-semibold">${displayRole}</div>
+                <button onclick="handleLogout()" class="p-1 rounded-full hover:bg-orange-700 transition">
+                    ${icon('log-out', 'h-5 w-5 text-white')}
+                </button>
+            `;
+            // Re-renderizar ícones do lucide
+            lucide.createIcons();
+        };
+
+        window.handleLogout = async () => {
+            try {
+                // Limpa listeners para evitar vazamento de memória
+                if (unsubscribeSubscription) unsubscribeSubscription();
+                if (unsubscribeDriverOrders) unsubscribeDriverOrders();
+                if (unsubscribeAdminOrders) unsubscribeAdminOrders();
+                if (unsubscribeDriverProfiles) unsubscribeDriverProfiles();
+                if (unsubscribeClientOrders) unsubscribeClientOrders();
+                
+                await signOut(auth);
+                userRole = 'guest';
+                userId = null;
+                showNotification("Sessão terminada.", 'success');
+            } catch (error) {
+                console.error("Erro ao sair:", error);
+            }
+        };
+
+        const renderApp = () => {
+            if (!isAuthReady) return;
+
+            const content = document.getElementById('main-content');
+            if (!content) return;
+
+            // Limpa o conteúdo anterior
+            content.innerHTML = '';
+            
+            // Limpa listeners antigos ao renderizar uma nova view
+            if (unsubscribeSubscription) unsubscribeSubscription();
+            if (unsubscribeDriverOrders) unsubscribeDriverOrders();
+            if (unsubscribeAdminOrders) unsubscribeAdminOrders();
+            if (unsubscribeDriverProfiles) unsubscribeDriverProfiles();
+            if (unsubscribeClientOrders) unsubscribeClientOrders();
+
+
+            // Renderiza a view baseada na função
+            switch (userRole) {
+                case 'cliente':
+                    renderClientView(content);
+                    break;
+                case 'entregador':
+                    renderDriverView(content);
+                    break;
+                case 'admin':
+                    renderAdminView(content);
+                    break;
+                case 'guest':
+                default:
+                    renderGuestView(content);
+                    break;
+            }
+            lucide.createIcons();
+        };
+
+        // --- FUNÇÕES DE PAGAMENTO (MODAL E LÓGICA) ---
+
+        const MODAL_ID = 'payment-modal-container';
+
+        /**
+         * Exibe o modal de pagamento simulado.
+         * @param {string} title Título do modal.
+         * @param {number} amountKz Valor em Kwanzas.
+         * @param {string} description Descrição da transação.
+         * @param {function} onConfirm Callback de sucesso após simulação.
+         */
+        const showPaymentModal = (title, amountKz, description, onConfirm) => {
+            let existing = document.getElementById(MODAL_ID);
+            if (existing) existing.remove();
+
+            const html = `
+                <div id="${MODAL_ID}" class="fixed inset-0 bg-black bg-opacity-70 z-[100] flex items-center justify-center p-4">
+                    <div class="bg-white rounded-xl shadow-2xl w-full max-w-md p-6 animate-pulse-in">
+                        <div class="flex justify-between items-center pb-3 border-b">
+                            <h3 class="text-xl font-bold text-gray-800">${title}</h3>
+                            <button onclick="closePaymentModal()" class="text-gray-400 hover:text-gray-600">${icon('x', 'h-6 w-6')}</button>
+                        </div>
+                        <div class="py-4 space-y-4">
+                            <p class="text-sm text-gray-600">${description}</p>
+                            <div class="text-center p-3 bg-orange-50 rounded-lg border-l-4 border-primary-color">
+                                <span class="text-3xl font-extrabold text-primary-color">${amountKz.toLocaleString('pt-AO')} Kz</span>
+                            </div>
+
+                            <form id="payment-form" class="space-y-3">
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700">Método de Pagamento</label>
+                                    <select id="payment-method-select" required class="mt-1 block w-full rounded-md border border-gray-300 shadow-sm p-2 text-sm">
+                                        <option value="" disabled selected>Selecione o seu método</option>
+                                        <option value="multicaixa">Multicaixa Express (Simulado)</option>
+                                        <option value="transfer">Transferência Bancária (Simulado)</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label for="card-number" class="block text-sm font-medium text-gray-700">Referência (Simulada)</label>
+                                    <input type="text" id="card-number" required placeholder="Ex: 999999" class="mt-1 block w-full rounded-md border border-gray-300 shadow-sm p-2 text-sm">
+                                </div>
+                                <button type="submit" id="pay-button" class="w-full primary-color text-white font-bold py-3 rounded-lg shadow-md hover:opacity-90 transition disabled:bg-gray-400 disabled:cursor-not-allowed">
+                                    Pagar Agora
+                                </button>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            `;
+            document.body.insertAdjacentHTML('beforeend', html);
+            lucide.createIcons();
+            
+            // Attach form submission listener
+            document.getElementById('payment-form').addEventListener('submit', (e) => {
+                e.preventDefault();
+                const payButton = document.getElementById('pay-button');
+                payButton.disabled = true;
+                payButton.textContent = 'Processando Pagamento...';
+                
+                // Simulação de delay de pagamento
+                setTimeout(() => {
+                    closePaymentModal();
+                    onConfirm();
+                }, 2000);
+            });
+        };
+
+        window.closePaymentModal = () => {
+            const modal = document.getElementById(MODAL_ID);
+            if (modal) modal.remove();
+        };
+
+        const handleMonthlyPaymentPrompt = () => {
+            // Preço fixo da subscrição
+            const amount = MONTHLY_FEE_KZ;
+            showPaymentModal(
+                "Pagamento da Mensalidade da Plataforma",
+                amount,
+                "Pague a mensalidade de acesso (30 dias) para desbloquear o serviço de pedidos de gás.",
+                () => handleProcessMonthlyPayment(amount) // Callback de sucesso
+            );
+        };
+
+        const handleProcessMonthlyPayment = async (amount) => {
+            if (!userId) return;
+            
+            // Calcula a data de expiração (30 dias a partir de agora)
+            const expiryDate = new Date();
+            expiryDate.setDate(expiryDate.getDate() + 30);
+            
+            const subRef = doc(db, `artifacts/${appId}/users/${userId}/profile/subscription`);
+            
+            try {
+                await setDoc(subRef, {
+                    status: 'Ativa',
+                    amount: amount,
+                    paidAt: new Date().getTime(),
+                    expiryDate: expiryDate.getTime(),
+                }, { merge: true });
+                
+                // MENSAGEM MELHORADA: Clarifica que esta foi a ativação da mensalidade
+                showNotification('Assinatura da Plataforma ATIVA! Agora pode pagar o gás e finalizar o seu pedido.', 'success');
+            } catch (e) {
+                console.error("Erro ao processar pagamento mensal:", e);
+                showNotification('Erro no pagamento da mensalidade.', 'error');
+            }
+        };
+
+        // --- VIEWS (VISTAS) ESPECÍFICAS ---
+
+        // A. VIEW DE CONVIDADO (GUEST)
+        const renderGuestView = (container) => {
+            // ... (Código da Guest View permanece o mesmo)
+            container.innerHTML = `
+                <div class="text-center p-10 bg-white rounded-xl shadow-lg">
+                    <h2 class="text-3xl font-bold text-gray-800 mb-4 flex items-center justify-center">
+                        ${icon('droplet', 'h-8 w-8 text-primary-color mr-2')} Bem-vindo à AB Connect Gás
+                    </h2>
+                    <p class="text-lg text-gray-600 mb-6">
+                        A sua solução de entrega de gás rápida em Angola.
+                    </p>
+                    <p class="text-xl font-semibold mb-6 text-primary-color">
+                        Para fazer um pedido, é necessário iniciar sessão.
+                    </p>
+                    <button onclick="handleGuestLogin()" class="primary-color text-white font-bold py-3 px-8 rounded-full shadow-lg hover:opacity-90 transition transform hover:scale-105">
+                        ${icon('log-in', 'h-5 w-5 mr-2')} Iniciar Sessão
+                    </button>
+                    <div class="mt-8 text-sm text-gray-500">
+                        <p>ID de Sessão Atual: ${userId || 'A ser atribuído...'}</p>
+                    </div>
+                </div>
+            `;
+        };
+
+        window.handleGuestLogin = async () => {
+            // Re-tenta o login anônimo ou usa o token inicial
+            if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+            } else {
+                await signInAnonymously(auth);
+            }
+        };
+
+        // B. VIEW DE CLIENTE
+        const renderClientView = (container) => {
+            container.innerHTML = `
+                <h2 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2 text-primary-color flex items-center">
+                    ${icon('user', 'h-7 w-7 mr-2')} Área do Cliente
+                </h2>
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    <!-- Coluna de Fazer Pedido -->
+                    <div class="lg:col-span-1 bg-white p-6 rounded-xl shadow-md h-full">
+                        ${renderOrderForm()}
+                    </div>
+                    <!-- Coluna de Pedidos e Plano Mensal -->
+                    <div class="lg:col-span-2 space-y-6">
+                        ${renderClientSubscriptionBox()}
+                        <div class="bg-white p-6 rounded-xl shadow-md">
+                            <h3 class="text-xl font-semibold mb-4 text-gray-700 flex items-center">
+                                ${icon('list-ordered', 'h-5 w-5 mr-2')} Os Seus Pedidos
+                            </h3>
+                            <div id="order-history" class="space-y-4">
+                                <!-- Lista de pedidos injetada aqui -->
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            // Inicia os listeners
+            listenToClientOrders();
+            listenToClientSubscription(); // NOVO: Inicia o listener de subscrição
+            lucide.createIcons();
+        };
+
+        // NOVO: Listener para o status da subscrição
+        const listenToClientSubscription = () => {
+            if (!db || !userId || userRole !== 'cliente') {
+                if (unsubscribeSubscription) unsubscribeSubscription();
+                return;
+            }
+
+            const subRef = doc(db, `artifacts/${appId}/users/${userId}/profile/subscription`);
+
+            unsubscribeSubscription = onSnapshot(subRef, (docSnap) => {
+                const box = document.getElementById('client-subscription-box');
+                if (!box) return;
+                
+                // Formata o valor da mensalidade para exibição
+                const monthlyFeeDisplay = MONTHLY_FEE_KZ.toLocaleString('pt-AO') + ' Kz';
+
+                if (docSnap.exists() && docSnap.data().status === 'Ativa' && docSnap.data().expiryDate > new Date().getTime()) {
+                    clientSubscriptionStatus = 'Ativa';
+                    clientSubscriptionExpiry = docSnap.data().expiryDate;
+                    const expiryDate = new Date(clientSubscriptionExpiry).toLocaleDateString('pt-AO');
+                    box.querySelector('#sub-status').textContent = 'Mensalidade Ativa';
+                    box.querySelector('#sub-status').classList.remove('text-red-300');
+                    box.querySelector('#sub-status').classList.add('text-yellow-300');
+                    box.querySelector('#sub-info').innerHTML = `Válido até: <span class="font-bold">${expiryDate}</span>`;
+                    box.querySelector('#sub-button').textContent = 'Gerir Assinatura';
+                    box.querySelector('#sub-button').onclick = () => showNotification('Sua assinatura está ativa. Obrigado!', 'success');
+                } else {
+                    clientSubscriptionStatus = 'Inativa';
+                    clientSubscriptionExpiry = null;
+                    box.querySelector('#sub-status').textContent = 'Mensalidade Inativa';
+                    box.querySelector('#sub-status').classList.remove('text-yellow-300');
+                    box.querySelector('#sub-status').classList.add('text-red-300');
+                    box.querySelector('#sub-info').innerHTML = `Para fazer pedidos, ative a sua mensalidade.`;
+                    box.querySelector('#sub-button').textContent = `Pagar Mensalidade (${monthlyFeeDisplay})`;
+                    box.querySelector('#sub-button').onclick = () => handleMonthlyPaymentPrompt();
+                }
+            }, (error) => {
+                console.error("Erro no listener de subscrição:", error);
+            });
+        };
+
+        const renderClientSubscriptionBox = () => {
+            return `
+                <div id="client-subscription-box" class="p-6 rounded-xl shadow-lg primary-color text-white">
+                    <h3 class="text-2xl font-bold mb-3 flex items-center">
+                        ${icon('calendar-check', 'h-6 w-6 mr-2')} Taxa de Acesso à Plataforma
+                    </h3>
+                    <p class="text-lg mb-4">
+                        Status: <span id="sub-status" class="font-bold text-red-300">A Carregar...</span>
+                    </p>
+                    <p id="sub-info" class="text-sm">
+                        A carregar informações da sua subscrição...
+                    </p>
+                    <button id="sub-button" class="mt-4 bg-white text-primary-color font-semibold py-2 px-4 rounded-full text-sm hover:bg-gray-100 transition">
+                        A Carregar...
+                    </button>
+                </div>
+            `;
+        }
+
+        const renderOrderForm = () => {
+            // Preços atualizados: 12kg = 1000 Kz
+            const price12kg = PRICE_12KG_KZ;
+            const price50kg = PRICE_50KG_KZ; 
+            
+            // Formulário simplificado de pedido
+            return `
+                <h3 class="text-2xl font-bold mb-4 text-primary-color flex items-center">
+                    ${icon('truck', 'h-6 w-6 mr-2')} Fazer Novo Pedido
+                </h3>
+                <form id="new-order-form" class="space-y-4">
+                    <div>
+                        <label for="address" class="block text-sm font-medium text-gray-700">Morada de Entrega</label>
+                        <input type="text" id="address" required class="mt-1 block w-full rounded-md border border-gray-300 shadow-sm p-2">
+                    </div>
+                    <div>
+                        <label for="gasType" class="block text-sm font-medium text-gray-700">Tipo de Gás (Botija)</label>
+                        <select id="gasType" required class="mt-1 block w-full rounded-md border border-gray-300 shadow-sm p-2">
+                            <option value="12kg" data-price="${price12kg}">Botija 12kg - ${price12kg.toLocaleString('pt-AO')} Kz</option>
+                            <option value="50kg" data-price="${price50kg}">Botija 50kg - ${price50kg.toLocaleString('pt-AO')} Kz</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="paymentMethod" class="block text-sm font-medium text-gray-700">Método de Pagamento do Gás</label>
+                        <select id="paymentMethod" required class="mt-1 block w-full rounded-md border border-gray-300 shadow-sm p-2" disabled>
+                            <option value="prepaid">Pagamento Antecipado (Obrigatório)</option>
+                        </select>
+                        <p class="text-xs text-gray-500 mt-1">O pagamento antecipado do gás é obrigatório para confirmar o pedido.</p>
+                    </div>
+                    <button type="submit" class="w-full primary-color text-white font-bold py-3 rounded-full shadow-lg hover:opacity-90 transition transform hover:scale-[1.01]">
+                        Confirmar Pedido e Pagar Gás
+                    </button>
+                </form>
+            `;
+        };
+
+        // C. VIEW DE ENTREGADOR
+        
+        const renderDriverView = (container) => {
+            // ... (Driver View e listeners permanecem os mesmos, apenas a inicialização é limpa)
+            container.innerHTML = `
+                <h2 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2 text-primary-color flex items-center">
+                    ${icon('bike', 'h-7 w-7 mr-2')} Área do Entregador
+                </h2>
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <!-- Novos Pedidos -->
+                    <div class="bg-white p-6 rounded-xl shadow-md">
+                        <h3 class="text-xl font-semibold mb-4 text-gray-700 flex items-center">
+                            ${icon('bell', 'h-5 w-5 mr-2 text-red-500')} Novas Oportunidades
+                        </h3>
+                        <div id="new-orders" class="space-y-4">
+                            <p class="text-gray-500">A carregar novos pedidos...</p>
+                        </div>
+                    </div>
+                    <!-- Meus Pedidos Aceitos -->
+                    <div class="bg-white p-6 rounded-xl shadow-md">
+                        <h3 class="text-xl font-semibold mb-4 text-gray-700 flex items-center">
+                            ${icon('map-pin', 'h-5 w-5 mr-2 text-green-500')} Meus Pedidos em Rota
+                        </h3>
+                        <div id="accepted-orders" class="space-y-4">
+                            <p class="text-gray-500">Pedidos que você aceitou.</p>
+                        </div>
+                    </div>
+                </div>
+            `;
+            // Inicia o listener de pedidos
+            listenToDriverOrders();
+            lucide.createIcons();
+        };
+
+        // D. VIEW DE ADMINISTRADOR
+        let driverList = [];
+        
+        const renderAdminView = (container) => {
+            // ... (Admin View e listeners permanecem os mesmos, apenas a inicialização é limpa)
+            container.innerHTML = `
+                <h2 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2 text-primary-color flex items-center">
+                    ${icon('shield', 'h-7 w-7 mr-2')} Painel de Administração
+                </h2>
+                
+                <div class="space-y-6">
+                    
+                    <!-- 1. Gestão de Entregadores -->
+                    <div class="bg-white p-6 rounded-xl shadow-md">
+                        <h3 class="text-xl font-semibold mb-4 text-gray-700 flex items-center">
+                            ${icon('users', 'h-5 w-5 mr-2')} Gestão de Entregadores
+                        </h3>
+                        ${renderAdminDriverForm()}
+                        <div id="driver-list" class="mt-4 space-y-2">
+                            <!-- Lista de entregadores injetada aqui -->
+                        </div>
+                    </div>
+
+                    <!-- 2. Monitorização de Pedidos -->
+                    <div class="bg-white p-6 rounded-xl shadow-md">
+                        <h3 class="text-xl font-semibold mb-4 text-gray-700 flex items-center">
+                            ${icon('monitor', 'h-5 w-5 mr-2')} Monitorização de Todos os Pedidos
+                        </h3>
+                        <div id="all-orders-monitor" class="space-y-4">
+                            <!-- Todos os pedidos injetados aqui -->
+                        </div>
+                    </div>
+
+                </div>
+            `;
+
+            // Inicia listeners para Admin
+            listenToAdminOrders();
+            listenToDriverProfiles();
+            lucide.createIcons();
+        };
+
+        const renderAdminDriverForm = () => {
+            return `
+                <form id="add-driver-form" class="flex flex-col sm:flex-row space-y-2 sm:space-y-0 sm:space-x-4 p-4 border rounded-lg bg-gray-50">
+                    <div class="flex-grow">
+                        <label for="driverId" class="block text-xs font-medium text-gray-500">ID de Usuário (UID) do Novo Entregador</label>
+                        <input type="text" id="driverId" required placeholder="Insira o UID do novo entregador" class="mt-1 block w-full rounded-md border border-gray-300 shadow-sm p-2 text-sm">
+                    </div>
+                    <button type="submit" class="bg-green-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-green-700 transition">
+                        ${icon('plus', 'h-5 w-5 mr-1')} Adicionar
+                    </button>
+                </form>
+            `;
+        }
+
+
+        // --- FIREBASE: OPERAÇÕES E LISTENERS ---
+
+        // 1. Cliente: Colocar Pedido (Lógica atualizada para Pagamento)
+        window.addEventListener('load', () => {
+            document.addEventListener('submit', async (e) => {
+                
+                // Lógica de Adicionar Entregador (Admin)
+                if (e.target.id === 'add-driver-form') {
+                    e.preventDefault();
+                    const driverIdInput = document.getElementById('driverId').value.trim();
+                    if (userRole !== 'admin' || !driverIdInput) return;
+
+                    try {
+                        const driverDocRef = doc(db, `artifacts/${appId}/users/${driverIdInput}/profile/main`);
+                        await setDoc(driverDocRef, { role: 'entregador', addedBy: userId, addedAt: new Date().getTime() }, { merge: true });
+                        showNotification(`Entregador ${driverIdInput.substring(0, 8)} adicionado com sucesso!`, 'success');
+                        e.target.reset();
+                    } catch (error) {
+                        console.error("Erro ao adicionar entregador:", error);
+                        showNotification('Erro ao adicionar entregador. Verifique o UID.', 'error');
+                    }
+                    return;
+                }
+
+                // Lógica de Novo Pedido (Cliente)
+                if (e.target.id === 'new-order-form') {
+                    e.preventDefault();
+                    if (userRole !== 'cliente' || !userId) {
+                        showNotification('Por favor, inicie sessão como Cliente.', 'error');
+                        return;
+                    }
+
+                    // 1. Verifica Subscrição
+                    if (clientSubscriptionStatus !== 'Ativa') {
+                        showNotification('A sua mensalidade está inativa. Pague a mensalidade para continuar.', 'error');
+                        handleMonthlyPaymentPrompt(); // Pede para pagar a mensalidade
+                        return;
+                    }
+
+                    // 2. Coleta dados do pedido
+                    const address = document.getElementById('address').value;
+                    const gasSelect = document.getElementById('gasType');
+                    const gasType = gasSelect.value;
+                    // Preço é pego do atributo data-price do option
+                    const price = parseInt(gasSelect.options[gasSelect.selectedIndex].getAttribute('data-price'));
+                    
+                    // PAGAMENTO AGORA É SEMPRE ANTECIPADO (REQUISITO DO UTILIZADOR)
+                    const paymentMethod = 'prepaid'; 
+
+                    const newOrder = {
+                        customerId: userId,
+                        customerDisplayId: userId.substring(0, 8),
+                        address,
+                        gasType,
+                        price: price,
+                        paymentMethod: 'Antecipado', // Fixo
+                        createdAt: new Date().getTime(),
+                        driverId: null,
+                        driverName: null,
+                    };
+
+                    
+                    // --- PAGAMENTO ANTECIPADO DO GÁS (OBRIGATÓRIO) ---
+                    
+                    // Callback executado APÓS a simulação de pagamento bem-sucedida
+                    const prepaidOrderCallback = (tempOrderRefId) => async () => {
+                        try {
+                            const ordersCollectionRef = collection(db, getCollectionPath('orders'));
+                            // 1. Atualizar o status do pedido com os dados completos e isPaid=true
+                            await setDoc(doc(ordersCollectionRef, tempOrderRefId), {
+                                ...newOrder,
+                                isPaid: true, // Novo campo
+                                status: 'Pendente',
+                            }, { merge: true }); // Usar merge=true para atualizar o doc temporário
+                            
+                            // MENSAGEM MELHORADA: Clarifica que este é o pagamento do gás e o pedido
+                            showNotification('Pagamento do Gás Confirmado! O seu pedido foi colocado e está Pendente.', 'success');
+                            e.target.reset(); // Limpa o formulário
+                        } catch (error) {
+                            console.error("Erro ao finalizar pedido pré-pago:", error);
+                            showNotification('Erro ao finalizar pedido após pagamento.', 'error');
+                        }
+                    };
+                    
+                    // Crio o pedido com um status temporário para obter o ID antes do pagamento
+                    const ordersCollectionRef = collection(db, getCollectionPath('orders'));
+                    const tempOrderRef = await addDoc(ordersCollectionRef, { status: 'A Pagar', customerId: userId, createdAt: new Date().getTime() });
+                    
+                    // Mostra o modal de pagamento
+                    showPaymentModal(
+                        "Pagamento Antecipado do Gás",
+                        price,
+                        `Está a pré-pagar a sua botija de ${gasType}. O Entregador não precisará de cobrar no local.`,
+                        prepaidOrderCallback(tempOrderRef.id)
+                    );
+                }
+            });
+        });
+
+        // 2. Cliente: Listener de Pedidos (Atualizado para salvar no clientOrders)
+        const listenToClientOrders = () => {
+            if (!db || !userId) return;
+
+            const ordersRef = collection(db, getCollectionPath('orders'));
+            const q = query(ordersRef, where("customerId", "==", userId));
+
+            unsubscribeClientOrders = onSnapshot(q, (snapshot) => {
+                const historyElement = document.getElementById('order-history');
+                if (!historyElement) return;
+
+                clientOrders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
+                    .filter(order => order.status !== 'A Pagar'); // Ignora pedidos temporários
+
+                if (clientOrders.length === 0) {
+                    historyElement.innerHTML = '<p class="text-gray-500">Ainda não tem pedidos. Faça um acima!</p>';
+                    return;
+                }
+                
+                clientOrders.sort((a, b) => b.createdAt - a.createdAt); 
+
+                historyElement.innerHTML = clientOrders.map(order => `
+                    <div class="border p-4 rounded-lg shadow-sm ${order.status === 'Entregue' ? 'bg-green-50' : order.status === 'Pendente' ? 'bg-yellow-50' : 'bg-blue-50'}">
+                        <div class="flex justify-between items-center mb-1">
+                            <span class="font-semibold">${order.gasType} - ${order.price.toLocaleString('pt-AO')} Kz</span>
+                            <span class="text-sm font-medium ${order.status === 'Pendente' ? 'text-orange-600' : order.status === 'Em Rota' ? 'text-blue-600' : 'text-green-600'}">${order.status}</span>
+                        </div>
+                        <p class="text-sm text-gray-600 mb-1">Entrega em: ${order.address}</p>
+                        <p class="text-xs text-gray-500">Pagamento: <span class="font-semibold">${order.paymentMethod}</span> ${order.isPaid ? ' (Pago)' : ' (A Pagar)'}</p>
+                        ${order.driverId ? `<p class="text-xs text-gray-500 mt-1">Entregador: ${order.driverName || order.driverId.substring(0, 8)}</p>` : ''}
+                    </div>
+                `).join('');
+            }, (error) => {
+                console.error("Erro no listener de pedidos do cliente:", error);
+                historyElement.innerHTML = '<p class="text-red-500">Erro ao carregar o histórico de pedidos.</p>';
+            });
+        };
+
+        // 3. Entregador: Listener de Pedidos
+        const listenToDriverOrders = () => {
+            if (!db || !userId) return;
+
+            const ordersRef = collection(db, getCollectionPath('orders'));
+            
+            // Query para NOVOS PEDIDOS (status: Pendente)
+            const qNew = query(ordersRef, where("status", "==", "Pendente"));
+
+            // Query para MEUS PEDIDOS (status: Em Rota e driverId: meu ID)
+            const qAccepted = query(ordersRef, where("driverId", "==", userId));
+            
+            // Listener de Novos Pedidos
+            const unsubscribeNew = onSnapshot(qNew, (snapshot) => {
+                const newOrdersElement = document.getElementById('new-orders');
+                if (!newOrdersElement) return;
+
+                if (snapshot.empty) {
+                    newOrdersElement.innerHTML = '<p class="text-gray-500">Nenhum pedido pendente no momento. Relaxe!</p>';
+                    return;
+                }
+
+                const newOrders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+                newOrdersElement.innerHTML = newOrders.map(order => `
+                    <div class="border border-orange-300 p-4 rounded-lg shadow-md bg-white hover:shadow-lg transition">
+                        <div class="flex justify-between items-center mb-2">
+                            <span class="font-semibold text-lg text-orange-600">${order.gasType} (${order.price.toLocaleString('pt-AO')} Kz)</span>
+                            <span class="text-sm font-bold text-red-500">NOVO!</span>
+                        </div>
+                        <p class="text-sm text-gray-600">Morada: ${order.address}</p>
+                        <p class="text-xs text-gray-500 mb-2">Cliente: ${order.customerDisplayId} | Pagamento: <span class="font-bold">${order.paymentMethod} ${order.isPaid ? '(PAGO)' : '(A COBRAR)'}</span></p>
+                        <button onclick="acceptOrder('${order.id}')" class="mt-3 w-full bg-green-600 text-white font-bold py-2 rounded-lg hover:bg-green-700 transition">
+                            ${icon('check', 'h-4 w-4 mr-1')} Aceitar Pedido
+                        </button>
+                    </div>
+                `).join('');
+                lucide.createIcons();
+            }, (error) => {
+                console.error("Erro no listener de novos pedidos:", error);
+            });
+
+            // Listener de Pedidos Aceitos
+            const unsubscribeAccepted = onSnapshot(qAccepted, (snapshot) => {
+                const acceptedOrdersElement = document.getElementById('accepted-orders');
+                if (!acceptedOrdersElement) return;
+
+                const acceptedOrders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                const inRouteOrders = acceptedOrders.filter(order => order.status === 'Em Rota');
+
+                if (inRouteOrders.length === 0) {
+                    acceptedOrdersElement.innerHTML = '<p class="text-gray-500">Nenhum pedido em rota. Aceite um para começar.</p>';
+                    return;
+                }
+
+                acceptedOrdersElement.innerHTML = inRouteOrders.map(order => `
+                    <div class="border border-blue-300 p-4 rounded-lg shadow-md bg-white">
+                        <div class="flex justify-between items-center mb-2">
+                            <span class="font-semibold text-lg text-blue-600">${order.gasType} para ${order.address}</span>
+                        </div>
+                        <p class="text-xs text-gray-500 mb-3">Valor: ${order.price.toLocaleString('pt-AO')} Kz | Pagamento: <span class="font-bold">${order.paymentMethod} ${order.isPaid ? '(Pago)' : '(A COBRAR)'}</span></p>
+                        <button onclick="completeOrder('${order.id}')" class="mt-1 w-full bg-blue-600 text-white font-bold py-2 rounded-lg hover:bg-blue-700 transition">
+                            ${icon('package-check', 'h-4 w-4 mr-1')} Concluir Entrega
+                        </button>
+                    </div>
+                `).join('');
+                lucide.createIcons();
+            }, (error) => {
+                console.error("Erro no listener de pedidos aceitos:", error);
+            });
+
+            // Retorna a função de unsubscribe para limpar listeners
+            unsubscribeDriverOrders = () => {
+                unsubscribeNew();
+                unsubscribeAccepted();
+            };
+        };
+
+        // 4. Entregador: Aceitar Pedido
+        window.acceptOrder = async (orderId) => {
+            if (userRole !== 'entregador' || !userId) return;
+
+            const orderRef = doc(db, getCollectionPath('orders'), orderId);
+
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const orderDoc = await transaction.get(orderRef);
+
+                    if (!orderDoc.exists) throw new Error("Pedido não existe!");
+                    if (orderDoc.data().status !== 'Pendente') throw new Error("Este pedido já foi aceito.");
+
+                    transaction.update(orderRef, {
+                        status: 'Em Rota',
+                        driverId: userId,
+                        driverName: userId.substring(0, 8),
+                        acceptedAt: new Date().getTime(),
+                    });
+                });
+                showNotification('Pedido aceito! A rota já está no seu mapa.', 'success');
+            } catch (e) {
+                console.error("Erro ao aceitar pedido:", e);
+                showNotification(e.message || 'Erro ao aceitar pedido. Tente novamente.', 'error');
+            }
+        };
+
+        // 5. Entregador: Concluir Pedido
+        window.completeOrder = async (orderId) => {
+            if (userRole !== 'entregador' || !userId) return;
+
+            const orderRef = doc(db, getCollectionPath('orders'), orderId);
+            
+            try {
+                // Como agora o pagamento é obrigatório ser Antecipado, o status isPaid deve ser true.
+                await updateDoc(orderRef, {
+                    status: 'Entregue',
+                    completedAt: new Date().getTime(),
+                    isPaid: true, // Já pago antecipadamente
+                });
+                showNotification('Entrega concluída com sucesso!', 'success');
+            } catch (e) {
+                console.error("Erro ao concluir pedido:", e);
+                showNotification('Erro ao concluir pedido.', 'error');
+            }
+        };
+
+        // 6. Admin: Listener de Perfis de Entregador
+        const listenToDriverProfiles = () => {
+            if (!db) return;
+
+            const driversRef = collection(db, `artifacts/${appId}/users`);
+
+            const renderDriverList = () => {
+                const listElement = document.getElementById('driver-list');
+                if (!listElement) return;
+
+                if (driverList.length === 0) {
+                    listElement.innerHTML = '<p class="text-gray-500">Nenhum entregador registado.</p>';
+                    return;
+                }
+
+                driverList.sort((a, b) => a.role.localeCompare(b.role));
+
+                listElement.innerHTML = `
+                    <p class="text-sm font-semibold mt-4 text-gray-700">Entregadores Ativos:</p>
+                    <ul class="border rounded-lg divide-y bg-white">
+                        ${driverList.filter(d => d.role === 'entregador').map(driver => `
+                            <li class="p-3 flex justify-between items-center text-sm">
+                                <span>${driver.id.substring(0, 8)}... (${driver.role})</span>
+                                <button onclick="removeDriver('${driver.id}')" class="text-red-500 hover:text-red-700 p-1 rounded-full hover:bg-red-100 transition">
+                                    ${icon('x', 'h-4 w-4')}
+                                </button>
+                            </li>
+                        `).join('')}
+                        ${driverList.filter(d => d.role === 'admin').map(driver => `
+                            <li class="p-3 flex justify-between items-center text-sm bg-gray-100">
+                                <span class="font-bold">Admin: ${driver.id.substring(0, 8)}...</span>
+                                <span class="text-xs text-gray-500">Não Removível</span>
+                            </li>
+                        `).join('')}
+                    </ul>
+                `;
+                lucide.createIcons();
+            };
+
+            const q = query(driversRef);
+            unsubscribeDriverProfiles = onSnapshot(q, (snapshot) => {
+                 driverList = snapshot.docs
+                    .map(doc => ({ id: doc.id, role: doc.data().profile?.main?.role || doc.data().role || 'cliente' }));
+                
+                // Adicionar o Admin para não o perder
+                if (!driverList.some(d => d.id === userId)) {
+                    driverList.push({ id: userId, role: userRole });
+                }
+
+                renderDriverList();
+            }, (error) => {
+                console.error("Erro no listener de perfis de entregador:", error);
+                driverList = [{ id: userId, role: userRole, error: true }];
+                renderDriverList();
+            });
+            
+        };
+
+        // 7. Admin: Remover Entregador
+        window.removeDriver = async (targetId) => {
+            if (userRole !== 'admin' || !userId || targetId === userId) {
+                 showNotification('Não pode remover o seu próprio perfil Admin.', 'error');
+                 return;
+            }
+
+            const driverDocRef = doc(db, `artifacts/${appId}/users/${targetId}/profile/main`);
+            
+            try {
+                // Altera a função para 'cliente'
+                await updateDoc(driverDocRef, { role: 'cliente', removedBy: userId, removedAt: new Date().getTime() });
+
+                // Altera pedidos em rota para "Pendente" (libera para outro entregador)
+                const ordersRef = collection(db, getCollectionPath('orders'));
+                const q = query(ordersRef, where("driverId", "==", targetId), where("status", "==", "Em Rota"));
+                const snapshot = await getDocs(q);
+                
+                const updates = snapshot.docs.map(doc => updateDoc(doc.ref, {
+                    status: 'Pendente',
+                    driverId: null,
+                    driverName: null,
+                }));
+                await Promise.all(updates);
+
+                showNotification(`Entregador ${targetId.substring(0, 8)} removido. Pedidos reatribuídos.`, 'success');
+            } catch (e) {
+                console.error("Erro ao remover entregador:", e);
+                showNotification('Erro ao remover entregador. Tente novamente.', 'error');
+            }
+        };
+
+
+        // 8. Admin: Monitoramento de Pedidos
+        const listenToAdminOrders = () => {
+            if (!db) return;
+
+            const ordersRef = collection(db, getCollectionPath('orders'));
+            const q = query(ordersRef);
+
+            unsubscribeAdminOrders = onSnapshot(q, (snapshot) => {
+                const monitorElement = document.getElementById('all-orders-monitor');
+                if (!monitorElement) return;
+
+                const orders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
+                    .filter(order => order.status !== 'A Pagar'); // Ignora pedidos temporários
+
+                if (orders.length === 0) {
+                    monitorElement.innerHTML = '<p class="text-gray-500">Nenhum pedido no sistema.</p>';
+                    return;
+                }
+                
+                orders.sort((a, b) => b.createdAt - a.createdAt); // Mais recentes primeiro
+
+                monitorElement.innerHTML = `
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">ID / Cliente</th>
+                                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Botija / Morada</th>
+                                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Pag. / Valor</th>
+                                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Entregador</th>
+                                    <th class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                ${orders.map(order => {
+                                    const statusColor = order.status === 'Entregue' ? 'bg-green-100 text-green-800' :
+                                                        order.status === 'Em Rota' ? 'bg-blue-100 text-blue-800' :
+                                                        'bg-yellow-100 text-yellow-800';
+                                    const paymentColor = order.isPaid ? 'text-green-600' : 'text-red-600';
+                                    return `
+                                        <tr>
+                                            <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-900">
+                                                <span class="font-mono text-xs">${order.id.substring(0, 6)}</span><br>
+                                                <span class="text-xs text-gray-500">${order.customerDisplayId}</span>
+                                            </td>
+                                            <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">
+                                                <span class="font-medium">${order.gasType}</span><br>
+                                                <span class="text-xs">${order.address}</span>
+                                            </td>
+                                            <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">
+                                                <span class="font-bold ${paymentColor}">${order.isPaid ? 'PAGO' : 'A PAGAR'}</span><br>
+                                                <span class="text-xs">${order.price.toLocaleString('pt-AO')} Kz</span>
+                                            </td>
+                                            <td class="px-3 py-4 whitespace-nowrap text-sm text-gray-500">
+                                                ${order.driverId ? `<span class="font-medium">${order.driverName || order.driverId.substring(0, 8)}</span>` : 'Não Atribuído'}
+                                            </td>
+                                            <td class="px-3 py-4 whitespace-nowrap">
+                                                <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${statusColor}">
+                                                    ${order.status}
+                                                </span>
+                                            </td>
+                                        </tr>
+                                    `;
+                                }).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                `;
+            }, (error) => {
+                console.error("Erro no listener do monitor Admin:", error);
+                monitorElement.innerHTML = '<p class="text-red-500">Erro ao carregar o monitoramento de pedidos.</p>';
+            });
+        };
+        
+        // --- ASSISTENTE DE IA (AB CONNECT ASSISTENTE) LÓGICA ---
+        
+        window.toggleAiChat = () => {
+            if (!userId) {
+                showNotification('Por favor, inicie sessão para usar o Assistente.', 'error');
+                return;
+            }
+            if (userRole !== 'cliente') {
+                showNotification(`O Assistente está disponível apenas para Clientes (Função Atual: ${userRole}).`, 'error');
+                return;
+            }
+            
+            const existing = document.getElementById('ai-chat-modal');
+            if (existing) {
+                existing.remove();
+                return;
+            }
+
+            renderAiChatModal();
+        };
+
+        const renderAiChatModal = () => {
+            const chatModalHtml = `
+                <div id="ai-chat-modal" class="fixed bottom-20 right-2 sm:bottom-24 sm:right-6 w-11/12 max-w-sm h-3/4 max-h-[500px] bg-white rounded-xl shadow-2xl flex flex-col z-50 animate-pulse-in border border-gray-200">
+                    <!-- Header do Chat -->
+                    <div class="primary-color p-4 rounded-t-xl flex justify-between items-center">
+                        <h4 class="text-white font-bold flex items-center">
+                            ${icon('bot', 'h-5 w-5 mr-2')} AB Connect Assistente
+                        </h4>
+                        <button onclick="toggleAiChat()" class="text-white hover:text-gray-200">${icon('x', 'h-5 w-5')}</button>
+                    </div>
+
+                    <!-- Corpo do Chat (Mensagens) -->
+                    <div id="chat-messages" class="flex-grow p-4 overflow-y-auto space-y-4">
+                        <div class="flex justify-start">
+                            <div class="bg-gray-100 p-3 rounded-xl rounded-bl-sm shadow-sm text-sm text-gray-800 max-w-[85%]">
+                                Olá! Sou o AB Connect Assistente, o seu coordenador logístico virtual. Como posso ajudar com o seu gás hoje?
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Input do Chat -->
+                    <form id="chat-form" class="p-4 border-t border-gray-200 flex space-x-2">
+                        <input type="text" id="chat-input" placeholder="Pergunte sobre o seu pedido..." class="flex-grow border border-gray-300 rounded-full p-2 text-sm focus:border-primary-color focus:ring-1 focus:ring-primary-color" required>
+                        <button type="submit" class="primary-color text-white p-2 rounded-full hover:bg-orange-700 transition">
+                            ${icon('send', 'h-5 w-5')}
+                        </button>
+                    </form>
+                </div>
+            `;
+            document.body.insertAdjacentHTML('beforeend', chatModalHtml);
+            lucide.createIcons();
+            
+            // Adiciona listener ao formulário
+            document.getElementById('chat-form').addEventListener('submit', handleChatSubmit);
+        };
+        
+        const handleChatSubmit = async (e) => {
+            e.preventDefault();
+            const input = document.getElementById('chat-input');
+            const userQuery = input.value.trim();
+            if (!userQuery) return;
+
+            // 1. Mostrar a mensagem do utilizador
+            appendMessage(userQuery, 'user');
+            input.value = '';
+            
+            // Desativar input enquanto processa
+            const submitButton = document.querySelector('#chat-form button');
+            submitButton.disabled = true;
+
+            // 2. Obter e mostrar a resposta do AI
+            const aiResponse = await handleAiQuery(userQuery);
+            appendMessage(aiResponse, 'ai');
+            
+            // Reativar input
+            submitButton.disabled = false;
+        };
+        
+        const appendMessage = (message, sender) => {
+            const messagesContainer = document.getElementById('chat-messages');
+            if (!messagesContainer) return;
+
+            const isUser = sender === 'user';
+            const bgClass = isUser ? 'bg-primary-color text-white' : 'bg-gray-100 text-gray-800';
+            const positionClass = isUser ? 'justify-end' : 'justify-start';
+            const roundedClass = isUser ? 'rounded-br-sm' : 'rounded-bl-sm';
+
+            const messageHtml = `
+                <div class="flex ${positionClass}">
+                    <div class="${bgClass} p-3 rounded-xl ${roundedClass} shadow-md text-sm max-w-[85%]">
+                        ${message}
+                    </div>
+                </div>
+            `;
+            messagesContainer.insertAdjacentHTML('beforeend', messageHtml);
+            
+            // Scroll para a última mensagem
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        };
+        
+        /**
+         * Simula a lógica do assistente de IA com base nas regras do AB Connect Assistente.
+         * @param {string} query Consulta do utilizador.
+         * @returns {string} Resposta formatada.
+         */
+        const handleAiQuery = async (query) => {
+            // Simula um pequeno delay para processamento
+            await new Promise(resolve => setTimeout(resolve, 500)); 
+            
+            const lowerQuery = query.toLowerCase();
+            const latestOrder = clientOrders.length > 0 ? clientOrders[0] : null;
+
+            // --- Lógica de Intenção: Status do Pedido ---
+            if (lowerQuery.includes('pedido') || lowerQuery.includes('entrega') || lowerQuery.includes('status')) {
+                if (latestOrder) {
+                    const status = latestOrder.status;
+                    let response;
+                    switch (status) {
+                        case 'Pendente':
+                            response = `O seu pedido de ${latestOrder.gasType} (${latestOrder.id.substring(0, 6)}) está atualmente **Pendente**. Estamos a aguardar que um entregador aceite a rota. Pode demorar alguns minutos.`;
+                            break;
+                        case 'Em Rota':
+                            const eta = Math.floor(Math.random() * 20) + 10; // ETA simulado entre 10 e 30 minutos
+                            response = `Excelente notícia! O seu pedido de ${latestOrder.gasType} está **Em Rota**! O entregador ${latestOrder.driverName || latestOrder.driverId.substring(0, 6)} deverá chegar em aproximadamente **${eta} minutos** à morada: ${latestOrder.address}.`;
+                            break;
+                        case 'Entregue':
+                            response = `O seu último pedido de ${latestOrder.gasType} para ${latestOrder.address} foi **Entregue** com sucesso a ${new Date(latestOrder.completedAt).toLocaleDateString('pt-AO')}. Deseja fazer um novo pedido?`;
+                            break;
+                        default:
+                            response = `O status do seu último pedido (${latestOrder.id.substring(0, 6)}) é **${status}**.`;
+                    }
+                    return response;
+                } else {
+                    return "Não encontrei nenhum pedido ativo ou recente no seu histórico. Gostaria de fazer um novo pedido de gás?";
+                }
+            }
+
+            // --- Lógica de Intenção: Rastreamento / Localização ---
+            if (lowerQuery.includes('onde está') || lowerQuery.includes('localização') || lowerQuery.includes('chega')) {
+                const orderInRoute = clientOrders.find(o => o.status === 'Em Rota');
+                if (orderInRoute) {
+                    // Simulação de coordenadas (Luanda central)
+                    const lat = -8.83833 + (Math.random() * 0.01 - 0.005);
+                    const lng = 13.23444 + (Math.random() * 0.01 - 0.005);
+                    const eta = Math.floor(Math.random() * 15) + 5; 
+                    
+                    return `O entregador está a chegar! A sua localização simulada é nas coordenadas: **Lat ${lat.toFixed(5)}, Long ${lng.toFixed(5)}**. O ETA atual é de cerca de **${eta} minutos**.`;
+                } else {
+                    return "De momento, não tem nenhum pedido com o status 'Em Rota'. Só posso rastrear o entregador quando o seu pedido for aceite e estiver a caminho.";
+                }
+            }
+            
+            // --- Lógica de Intenção: Preço ---
+            if (lowerQuery.includes('preço') || lowerQuery.includes('valor')) {
+                const prices = `
+                    **Preços Atuais:**
+                    - Botija 12kg: ${PRICE_12KG_KZ.toLocaleString('pt-AO')} Kz
+                    - Botija 50kg: ${PRICE_50KG_KZ.toLocaleString('pt-AO')} Kz
+                    - Mensalidade da Plataforma: ${MONTHLY_FEE_KZ.toLocaleString('pt-AO')} Kz
+                `;
+                return `Claro, aqui estão os valores atualizados: ${prices} O preço da botija é somado à mensalidade (se inativa).`;
+            }
+
+            // --- Lógica de Intenção: Subscrição / Mensalidade ---
+            if (lowerQuery.includes('mensalidade') || lowerQuery.includes('subscrição') || lowerQuery.includes('plano')) {
+                if (clientSubscriptionStatus === 'Ativa') {
+                    const expiry = new Date(clientSubscriptionExpiry).toLocaleDateString('pt-AO');
+                    return `A sua mensalidade na plataforma está **Ativa** e é válida até **${expiry}** ( ${MONTHLY_FEE_KZ.toLocaleString('pt-AO')} Kz ). Está pronto para fazer novos pedidos!`;
+                } else {
+                    return `A sua mensalidade está **Inativa**. Para continuar a usar o serviço de pedidos, precisa de pagar a taxa de acesso de ${MONTHLY_FEE_KZ.toLocaleString('pt-AO')} Kz. Clique no botão 'Pagar Mensalidade' na sua área.`;
+                }
+            }
+            
+            // --- Lógica de Intenção: Ajuda Geral / Comandos não reconhecidos ---
+            if (lowerQuery.includes('ajuda') || lowerQuery.includes('novo pedido')) {
+                return "Posso ajudar com: **Status do Pedido**, **Localização do Entregador** (se em rota), **Preços** ou **Status da Sua Mensalidade**. Tente uma pergunta mais específica!";
+            }
+            
+            // Resposta padrão
+            return "Lamento, não entendi bem a sua pergunta. Como seu coordenador logístico, posso fornecer informações sobre seus pedidos, preços e subscrição. Pode reformular?";
+        };
+        
+        // --- FIM ASSISTENTE DE IA LÓGICA ---
+
+
+        // --- INICIALIZAÇÃO E CLEANUP ---
+
+        // Configuração de Limpeza para evitar listeners fantasmas
+        window.addEventListener('beforeunload', () => {
+            if (unsubscribeSubscription) unsubscribeSubscription();
+            if (unsubscribeDriverOrders) unsubscribeDriverOrders();
+            if (unsubscribeAdminOrders) unsubscribeAdminOrders();
+            if (unsubscribeDriverProfiles) unsubscribeDriverProfiles();
+            if (unsubscribeClientOrders) unsubscribeClientOrders();
+        });
+
+        // Simulação de login de função (Apenas para Teste/Demo Admin/Entregador)
+        window.tempSwitchRole = (newRole) => {
+            if(userId) {
+                switchUserRole(newRole);
+            } else {
+                showNotification('Por favor, inicie sessão primeiro.', 'error');
+            }
+        };
+        
+        // Adicionando botões de alternância de função no rodapé (apenas para teste)
+        window.addEventListener('load', () => {
+            const footer = document.querySelector('footer');
+            const roleButtons = document.createElement('div');
+            roleButtons.className = "flex justify-center space-x-4 p-2 bg-gray-700 w-full";
+            roleButtons.innerHTML = `
+                <button onclick="tempSwitchRole('cliente')" class="text-xs text-white p-1 rounded hover:bg-orange-500">Mudar para Cliente</button>
+                <button onclick="tempSwitchRole('entregador')" class="text-xs text-white p-1 rounded hover:bg-orange-500">Mudar para Entregador</button>
+                <button onclick="tempSwitchRole('admin')" class="text-xs text-white p-1 rounded hover:bg-orange-500">Mudar para Admin</button>
+            `;
+            if (footer) footer.insertAdjacentElement('beforebegin', roleButtons);
+            
+            // Inicia o Firebase após o carregamento completo da página
+            initializeFirebase();
+        });
+
+    </script>
+
+</body>
+</html>
